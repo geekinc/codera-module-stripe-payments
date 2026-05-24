@@ -1,0 +1,20 @@
+{
+  "name": "codera-module-stripe-payments",
+  "version": "1.0.0",
+  "description": "Accept payments, manage subscriptions, and handle Stripe webhooks.",
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.600.0",
+    "@aws-sdk/client-secrets-manager": "^3.600.0",
+    "@aws-sdk/lib-dynamodb": "^3.600.0",
+    "stripe": "^22.1.1"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.145",
+    "@types/node": "^20.17.0",
+    "typescript": "^5.6.0"
+  }
+}

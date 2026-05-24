@@ -1,0 +1,453 @@
+openapi: 3.0.3
+info:
+  title: Stripe Payments API
+  version: 1.0.0
+  description: >-
+    Stripe-powered payments module for checkout sessions, subscription management, payment history, and webhook
+    processing. Checkout creates a Stripe-hosted payment page. Subscriptions are managed via the Stripe Billing API.
+    Webhook events are verified using the Stripe-Signature header and stored in DynamoDB for the payment history
+    endpoint.
+
+
+    All paths are prefixed with `/stripe-payments` when the module is deployed behind the shared modules API Gateway.
+servers:
+  - url: '{baseUrl}/prod'
+    variables:
+      baseUrl:
+        default: https://{api-id}.execute-api.{region}.amazonaws.com
+        description: Shared modules gateway URL or custom domain
+components:
+  securitySchemes:
+    CognitoAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        Cognito access_token obtained from the User Management module's POST /user-management/auth/login response. Pass
+        as: Authorization: Bearer <access_token>
+  schemas:
+    ErrorResponse:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+    PaymentEvent:
+      type: object
+      properties:
+        PK:
+          type: string
+          description: Partition key (USER#<sub>)
+        SK:
+          type: string
+          description: Sort key (EVENT#<timestamp>#<event_id>)
+        event_type:
+          type: string
+          description: Normalized event type
+          enum:
+            - checkout_completed
+            - invoice_paid
+            - invoice_payment_failed
+            - subscription_deleted
+            - subscription_updated
+        stripe_event_id:
+          type: string
+          description: Stripe event ID
+        data:
+          type: string
+          description: JSON-encoded Stripe event data object
+        created_at:
+          type: string
+          format: date-time
+paths:
+  /stripe-payments/payments/checkout:
+    post:
+      summary: Create checkout session
+      description: >-
+        Creates a Stripe Checkout session and records it in DynamoDB. Returns a session ID and redirect URL. The client
+        should redirect the user to the returned URL to complete payment. Defaults to subscription mode if not
+        specified.
+      operationId: createCheckout
+      tags:
+        - Checkout
+      security:
+        - CognitoAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - price_id
+                - success_url
+                - cancel_url
+              properties:
+                price_id:
+                  type: string
+                  description: Stripe Price ID (e.g. price_1Abc...)
+                success_url:
+                  type: string
+                  format: uri
+                  description: URL to redirect to after successful payment
+                cancel_url:
+                  type: string
+                  format: uri
+                  description: URL to redirect to if the user cancels
+                mode:
+                  type: string
+                  enum:
+                    - payment
+                    - subscription
+                  default: subscription
+                  description: Checkout mode — one-time payment or recurring subscription
+            example:
+              price_id: price_1MotwRLkdIwHu7ixYhjhJlmN
+              success_url: https://app.example.com/success
+              cancel_url: https://app.example.com/cancel
+              mode: subscription
+      responses:
+        '200':
+          description: Checkout session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - session_id
+                  - url
+                properties:
+                  session_id:
+                    type: string
+                    description: Stripe Checkout Session ID
+                    example: cs_test_a1b2c3d4
+                  url:
+                    type: string
+                    format: uri
+                    description: Stripe-hosted checkout page URL
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: price_id, success_url, and cancel_url are required
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Unauthorized
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Internal server error
+  /stripe-payments/payments/subscription:
+    get:
+      summary: Get subscription status
+      description: >-
+        Returns the authenticated user's active Stripe subscription, if any. Looks up the Stripe customer by the user's
+        email address. Returns { subscription: null } if no active subscription is found.
+      operationId: getSubscription
+      tags:
+        - Subscriptions
+      security:
+        - CognitoAuth: []
+      responses:
+        '200':
+          description: Subscription status (active subscription or null)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required:
+                      - subscription_id
+                      - status
+                      - cancel_at_period_end
+                    properties:
+                      subscription_id:
+                        type: string
+                        description: Stripe Subscription ID
+                        example: sub_1MotwRLkdIwHu7ix
+                      status:
+                        type: string
+                        description: Subscription status
+                        example: active
+                      current_period_end:
+                        type: integer
+                        nullable: true
+                        description: Unix timestamp of current period end
+                        example: 1678000000
+                      plan:
+                        type: object
+                        nullable: true
+                        description: Stripe Plan object for the subscription item
+                      cancel_at_period_end:
+                        type: boolean
+                        description: Whether the subscription cancels at period end
+                        example: false
+                  - type: object
+                    required:
+                      - subscription
+                    properties:
+                      subscription:
+                        type: string
+                        nullable: true
+                        example: null
+                        description: null when user has no active subscription
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Unauthorized
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Internal server error
+  /stripe-payments/payments/subscription/cancel:
+    post:
+      summary: Cancel subscription
+      description: >-
+        Cancels a subscription at the end of the current billing period. The subscription remains active until the
+        period ends and is not immediately terminated.
+      operationId: cancelSubscription
+      tags:
+        - Subscriptions
+      security:
+        - CognitoAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - subscription_id
+              properties:
+                subscription_id:
+                  type: string
+                  description: Stripe Subscription ID to cancel
+            example:
+              subscription_id: sub_1MotwRLkdIwHu7ix
+      responses:
+        '200':
+          description: Subscription marked for cancellation
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - message
+                  - cancel_at_period_end
+                properties:
+                  message:
+                    type: string
+                    example: Subscription will cancel at period end
+                  cancel_at_period_end:
+                    type: boolean
+                    example: true
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: subscription_id is required
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Unauthorized
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Internal server error
+  /stripe-payments/payments/history:
+    get:
+      summary: Payment history
+      description: >-
+        Returns the authenticated user's payment events from DynamoDB, ordered newest-first. Supports cursor-based
+        pagination via a base64-encoded lastEvaluatedKey parameter.
+      operationId: getPaymentHistory
+      tags:
+        - Payment History
+      security:
+        - CognitoAuth: []
+      parameters:
+        - name: lastEvaluatedKey
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Base64-encoded DynamoDB ExclusiveStartKey for pagination (from next_token in previous response)
+      responses:
+        '200':
+          description: Payment events
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - events
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PaymentEvent'
+                  next_token:
+                    type: string
+                    nullable: true
+                    description: >-
+                      Base64-encoded pagination cursor — pass as lastEvaluatedKey to fetch the next page. Absent when
+                      there are no more results.
+              example:
+                events:
+                  - PK: USER#a1b2c3d4
+                    SK: EVENT#2025-03-15T12:00:00.000Z#evt_1abc
+                    event_type: invoice_paid
+                    stripe_event_id: evt_1abc
+                    data: '{"id":"in_1abc","amount_paid":2000}'
+                    created_at: '2025-03-15T12:00:00.000Z'
+                next_token: null
+        '400':
+          description: Invalid pagination token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Invalid lastEvaluatedKey
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Unauthorized
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Internal server error
+  /stripe-payments/payments/webhook:
+    post:
+      summary: Stripe webhook receiver
+      description: >-
+        Receives and processes Stripe webhook events. The request body must be the raw Stripe event payload. Stripe
+        signs each webhook delivery with the Stripe-Signature header, which is verified against the configured webhook
+        signing secret. Duplicate events (by Stripe event ID) are acknowledged but not reprocessed. Handled event types:
+        checkout.session.completed, invoice.paid, invoice.payment_failed, customer.subscription.deleted,
+        customer.subscription.updated.
+      operationId: stripeWebhook
+      tags:
+        - Webhooks
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          description: Stripe webhook signature for payload verification (set automatically by Stripe)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Stripe Event object — see https://stripe.com/docs/api/events
+              properties:
+                id:
+                  type: string
+                  description: Stripe event ID
+                type:
+                  type: string
+                  description: Event type (e.g. invoice.paid)
+                created:
+                  type: integer
+                  description: Unix timestamp of event creation
+                data:
+                  type: object
+                  properties:
+                    object:
+                      type: object
+                      description: The Stripe object associated with the event
+      responses:
+        '200':
+          description: Webhook received and processed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - received
+                properties:
+                  received:
+                    type: boolean
+                    example: true
+        '400':
+          description: Missing signature/body or invalid webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Invalid webhook signature
+  /stripe-payments/payments/config:
+    get:
+      summary: Public config (publishable key)
+      description: >-
+        Returns the Stripe publishable key for client-side Stripe.js initialization. This endpoint is public and
+        requires no authentication.
+      operationId: getConfig
+      tags:
+        - Configuration
+      responses:
+        '200':
+          description: Stripe publishable key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - publishable_key
+                properties:
+                  publishable_key:
+                    type: string
+                    description: Stripe publishable key for client-side use
+                    example: pk_test_51MotwRLkdIwHu7ix...
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                message: Internal server error

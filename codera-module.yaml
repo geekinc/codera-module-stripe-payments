@@ -1,0 +1,72 @@
+version: "1.0"
+module:
+  name: stripe-payments
+  description: Accept payments, manage subscriptions, and handle Stripe webhooks.
+  icon: credit-card
+runtime: nodejs20.x
+build:
+  command: npm ci && npm run build
+  output: dist
+endpoints:
+  - method: POST
+    path: /payments/checkout
+    handler: handlers/create-checkout
+    auth: cognito
+    description: Create checkout session
+  - method: GET
+    path: /payments/subscription
+    handler: handlers/subscription
+    auth: cognito
+    description: Get subscription status
+  - method: POST
+    path: /payments/subscription/cancel
+    handler: handlers/subscription
+    auth: cognito
+    description: Cancel subscription
+  - method: GET
+    path: /payments/history
+    handler: handlers/payment-history
+    auth: cognito
+    description: Payment history
+  - method: POST
+    path: /payments/webhook
+    handler: handlers/webhook
+    auth: none
+    description: Stripe webhook receiver
+  - method: GET
+    path: /payments/config
+    handler: handlers/config
+    auth: none
+    description: Public config (publishable key)
+config:
+  - key: stripe_secret_key
+    label: Stripe Secret Key
+    type: secret
+    required: true
+    description: Your Stripe secret key (starts with sk_live_ or sk_test_)
+    placeholder: sk_live_...
+  - key: stripe_webhook_secret
+    label: Stripe Webhook Signing Secret
+    type: secret
+    required: true
+    description: Webhook endpoint signing secret (starts with whsec_)
+    placeholder: whsec_...
+  - key: stripe_publishable_key
+    label: Stripe Publishable Key
+    type: string
+    required: true
+    description: Your Stripe publishable key (starts with pk_live_ or pk_test_)
+    placeholder: pk_live_...
+resources:
+  - name: payment-events
+    type: dynamodb_table
+    config:
+      type: dynamodb_table
+      partition_key:
+        name: PK
+        key_type: S
+      sort_key:
+        name: SK
+        key_type: S
+      billing_mode: on_demand
+openapi_spec: openapi.yaml
